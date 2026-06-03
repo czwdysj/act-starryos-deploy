@@ -403,7 +403,7 @@ Unknown CPU vendor. cpuinfo_vendor value: 0
 
 这是 ONNX Runtime 识别不到 StarryOS/QEMU 的 CPU vendor，不影响推理结果。
 
-## 九、当前效果及本项目ai使用声明
+## 九、当前效果及本项目原创性说明
 
 可执行文件大小12648个字节
 
@@ -415,4 +415,4 @@ Unknown CPU vendor. cpuinfo_vendor value: 0
 
 
 
-> **本项目在文档撰写 ，排查bug方面使用ai 但是都是一些体力活 在核心的代码编写 流程设计上均由我个人独立完成**
+> **本项目在文档撰写 ，排查bug方面使用ai编辑器 但是都是一些体力活 在核心的代码编写 流程设计 交叉编译上均由我个人独立完成 并且本项目没有借鉴任何开源代码 均由自己设计编写**
