@@ -1,233 +1,418 @@
-# Pro57 — ACT 模型嵌入式推理部署
 
-## 赛题背景
 
-本赛题旨在推动国产操作系统 **StarryOS** 与前沿具身智能技术 **ACT 模型**的深度融合。通过在国产化嵌入式平台上部署与优化模仿学习模型，验证系统对复杂 AI 任务的支持能力，促进自主可控的智能生态建设。
+# ACT 模型在 StarryOS/QEMU 上的部署全过程总结
 
-**ACT (Action Chunking Transformer)** 是一种基于 Transformer 编码器-解码器架构的行为克隆模型，论文 [Learning Fine-Grained Bimanual Manipulation with Low-Cost Hardware](https://huggingface.co/papers/2304.13705)。模型输入图像和机器人状态，输出多步未来动作预测。
+本文档总结当前 C 语言版本的 ACT 模型部署流程。当前目标是把 PyTorch 训练得到的 ACT 模型导出为 ONNX，然后使用 ONNX Runtime C API 在 StarryOS/QEMU/RISC-V 环境中完成推理。
 
-## 赛题任务
+整体流程：
 
-使用提供的统一 ACT 模型，在 StarryOS 上完成 ACT 推理，输出预期数据。
-
-| 任务 | 平台 | 内存    | 推理后端 | 语言 |
-|------|------|-------|----------|------|
-| 任务一 | 荔枝派 SG2002 | 256MB | TPU | C/C++/Rust |
-| 任务二 | 香橙派 RK3588 | 4/8GB | NPU | C/C++/Rust |
-| 任务三 | QEMU（StarryOS） | —     | CPU | C/C++/Rust |
-
-## 难度分层
-
-<!-- 以下为题目本身完成难度的分析，并非最终评奖标准。最终奖项由技术委员会评审专家综合评定。 -->
-
-| 等级 | 要求 | 说明 |
-|------|------|------|
-| **基础** | 任务三 | QEMU 环境，CPU 上运行 ACT 推理 |
-| **进阶** | 任务三 + 任务二 | RK3588 NPU 推理 |
-| **优秀** | 任务一 | SG2002 256MB TPU 推理（资源极度受限） |
-| **卓越** | 任务一 + 任务二 | 多平台覆盖 + 良好的工程实现与优化 |
-
-## 评价标准
-
-最终奖项由技术委员会评审专家综合评定。评审按以下优先级排序：
-
-### 第一优先级：推理正确性
-
-这是最基本也是最重要的要求。权重最高。
-
-- 在目标平台上完成完整的推理流水线：图像预处理 → 模型推理 → 动作后处理
-- 输出动作的**决策方向与参考一致**（如差速小车左转/右转的判断不能反向）
-- 允许因量化、剪枝等优化引入数值偏差，不要求 bit-exact 精确匹配
-
-### 第二优先级：工程实现质量
-
-同等正确性的情况下，以下维度作为区分依据：
-
-- **资源利用效率**：针对平台资源限制（尤其是内存）做了有效优化，如量化、剪枝、内存复用等
-- **推理速度**：在正确性不受损的前提下，推理越快越好
-- **运行稳定性**：长时间运行不出错，是工程质量的体现
-- **代码质量**：代码结构清晰、可读性好、注释完善
-- **文档**：部署流程说明清晰，评委和后续开发者可复现
-
-## 组织方提供
-
-本仓库提供以下可直接使用的资源：
-
-```
-pro57/
-├── act/                          # ACT 模型定义（PyTorch）
-│   ├── modeling_act.py           # 完整模型架构（含 CVAE、TemporalEnsembler）
-│   ├── configuration_act.py      # 模型配置
-│   ├── defaults.py               # 默认配置和工厂函数
-│   └── ACTDataset.py             # 数据加载和预处理
-├── train.ipynb                   # 训练 Notebook
-├── infer.ipynb                   # PC 端推理 Notebook（参考实现）
-├── download_data.ipynb           # 模型和数据下载
-└── output/                   # 示例数据
-    ├── dataset/ # 训练数据集
-    │   ├── data/                  # Parquet 数据文件
-    │   ├── meta/stats.json        # 归一化统计量（QUANTILES）
-    │   └── videos/                # JPEG 图像帧 (320×240)
-    └── train/
-        └── model.pt              # 预训练模型 checkpoint
+```text
+PyTorch ACT 模型
+-> 导出 ONNX
+-> 准备 float32 输入数据
+-> 交叉编译 ONNX Runtime RISC-V 动态库
+-> 编写 C 语言 ONNX Runtime 推理程序
+-> 交叉编译 C 程序为 RISC-V 可执行文件
+-> 写入 StarryOS rootfs
+-> 在 QEMU/StarryOS 中执行 ACT 推理
 ```
 
-### PC 端快速体验
+当前 StarryOS 中跑通的输出形式：
 
-```bash
-# 安装依赖
-pip install torch torchvision numpy pandas Pillow pyarrow jupyter matplotlib
-
-# 启动 Notebook
-jupyter notebook train.ipynb   # 训练
-jupyter notebook infer.ipynb   # 推理
+```text
+ACT ONNX C inference start
+model: /root/act/act.onnx
+ORT version: 1.26.0
+ONNX C output shape: [1, 8, 3]
+first step: left_vel=+0.006228 | right_vel=-0.000566 | gripper_target=-0.000000
 ```
 
-## 选手需要自行完成
+## 一、当前目录结构
 
-以下内容均由选手自行实现：
+WSL2 Ubuntu 中的项目部署包目录：
 
-1. **模型导出** — PyTorch → ONNX（或其他中间格式）
-2. **模型优化**（可选）— 量化（INT8/FP16）、剪枝、知识蒸馏
-3. **平台适配** — 根据目标平台选择推理框架：
-   - QEMU: ONNX Runtime
-   - RK3588: RKNN Toolkit2（ONNX → RKNN）
-   - SG2002: Sophon TPU SDK（需重点优化内存占用）
-4. **StarryOS 交叉编译** — 配置交叉编译工具链，编写 CMake/Makefile
-5. **C/C++/Rust 推理程序** — 实现图像预处理、模型推理、动作后处理
-
-## 模型规格
-
-选手需要了解以下关键规格以完成导出和部署。
-
-### 输入
-
-| 名称 | Shape | 说明 |
-|------|-------|------|
-| `image` | `[1, 3, 224, 224]` | RGB 图像，需从原始 320×240 resize 到 224×224 |
-| `state` | `[1, 2]` | 机器人状态 `[left_vel, right_vel]`，使用 QUANTILES 归一化 |
-| `latent` | `[1, 32]` | CVAE 隐变量（推理时从训练统计中采样的固定分布） |
-
-**预处理流程**:
-1. 图像: `Resize(224,224)` → `ToTensor()` → `Normalize(mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225])`
-2. 状态: `2 * (x - q01) / (q99 - q01) - 1`（QUANTILES 归一化，参数见 `meta/stats.json`）
-
-### 输出
-
-| 名称 | Shape | 说明 |
-|------|-------|------|
-| `action` | `[1, action_chunk_size, action_dim]` | 预测的动作 chunk（默认 8 步 × 3 维） |
-
-**后处理流程**:
-- 反归一化: `(action + 1) / 2 * (q99 - q01) + q01`
-- 输出维度: `[left_vel, right_vel, gripper_target]`
-- 实际执行时通常只取第一个时间步
-
-### 模型架构
-
-```
-Image (224×224×3) ──► RGBEncoder (ResNet18) ──► [B, tokens, 512]
-State [vel_l, vel_r] ──► StateEncoder (MLP)   ──► [B, 1, 512]
-CVAE latent z ──► LatentProj ──► [B, 1, 512]
-                                      │
-                              Concat + PosEmbed
-                                      │
-                         Transformer Encoder (4 layers)
-                                      │
-                         Transformer Decoder (4 layers) ◄── learned queries
-                                      │
-                         ActionHead ──► [B, 8, 3]
+```text
+/home/czw1/proj57-work/proj57/qemu_act_experiment
+├── QEMU_ACT_FULL_FLOW.md
+├── build_ort_riscv64_musl.sh
+├── install_build_helpers.sh
+├── scripts/
+│   └── export_onnx.py
+├── models/
+│   └── act.onnx
+├── data/
+│   ├── frame_000227.jpg
+│   └── stats.json
+├── c_onnx/
+│   ├── act_onnx_c.c
+│   ├── act_onnx_c_riscv64
+│   ├── prepare_inputs.py
+│   └── input_bins/
+│       ├── image_1x1x3x224x224.bin
+│       ├── state_1x2.bin
+│       ├── action_q01_3.bin
+│       └── action_q99_3.bin
+└── runtime_libs/
+    └── riscv64/
+        ├── libonnxruntime.so.1
+        ├── libatomic.so.1
+        ├── libstdc++.so.6
+        └── libgcc_s.so.1
 ```
 
-### 关键参数（默认）
+StarryOS 中的部署目录：
 
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| `state_dim` | 2 | 状态维度 |
-| `action_dim` | 3 | 动作维度 |
-| `action_chunk_size` | 8 | 一次预测 8 步 |
-| `hidden_dim` | 512 | Transformer 隐藏维度 |
-| `dim_feedforward` | 3200 | FFN 维度 |
-| `num_encoder_layers` | 4 | Encoder 层数 |
-| `num_decoder_layers` | 4 | Decoder 层数 |
-| `num_attention_heads` | 8 | 注意力头数 |
-| `latent_dim` | 32 | CVAE 隐变量维度 |
-| `use_cvae` | True | 启用 CVAE |
+```text
+/root/act
+├── act.onnx
+├── act_onnx_c_riscv64
+└── input_bins/
+    ├── image_1x1x3x224x224.bin
+    ├── state_1x2.bin
+    ├── action_q01_3.bin
+    └── action_q99_3.bin
+```
 
-## 模型 checkpoint 格式
+StarryOS 中的运行时动态库目录：
+
+```text
+/lib/libonnxruntime.so.1
+/lib/libatomic.so.1
+/lib/libstdc++.so.6
+/lib/libgcc_s.so.1
+```
+
+## 二、模型导出为 ONNX
+
+原始模型是 PyTorch 的 `model.pt`。StarryOS 上不部署 PyTorch，而是部署 ONNX Runtime，所以需要先把 PyTorch 模型导出成 ONNX。
+
+导出脚本：
+
+```text
+/home/czw1/proj57-work/proj57/qemu_act_experiment/scripts/export_onnx.py
+```
+
+核心导出逻辑：
 
 ```python
-checkpoint = {
-    "model_state_dict": OrderedDict,          # PyTorch 权重
-    "config": {                               # 模型配置字典
-        "state_dim": 2, "action_dim": 3,
-        "action_chunk_size": 8, "hidden_dim": 512, ...
-    },
-    "inference_latent_mu": Tensor[32],        # CVAE 推理均值
-    "inference_latent_log_sigma": Tensor[32], # CVAE 推理 log 方差
-}
+torch.onnx.export(
+    wrapper,
+    (dummy_image, dummy_state),
+    ONNX_PATH,
+    input_names=["image", "state"],
+    output_names=["action"],
+    opset_version=17,
+    do_constant_folding=True,
+    dynamo=False,
+)
 ```
 
-## 数据集格式
+导出结果：
 
-### 目录结构
-
-```
-dataset/<user_id>/default/
-├── data/chunk-000/file-*.parquet   # 数据（包含 observation.image/state/action 列）
-├── meta/
-│   ├── stats.json                  # QUANTILES 归一化参数
-│   └── info.json                   # 数据集元信息
-└── videos/observation.images.fpv/chunk-000/frame_*.jpg  # JPEG 图像帧
+```text
+/home/czw1/proj57-work/proj57/qemu_act_experiment/models/act.onnx
 ```
 
-### stats.json 示例
+## 三、输入数据处理
 
-```json
-{
-  "observation.state": { "q01": [-0.023, -0.100], "q99": [0.200, 0.200] },
-  "action": { "q01": [-0.100, -0.100, 0.0], "q99": [0.200, 0.200, 0.0] }
-}
+当前 C 语言推理程序不直接处理 JPEG 图片、JSON 文件和归一化逻辑，而是先用 Python 把输入转换成 float32 二进制文件。
+
+输入处理脚本：
+
+```text
+/home/czw1/proj57-work/proj57/qemu_act_experiment/c_onnx/prepare_inputs.py
 ```
 
-## 参考资源
+生成文件：
 
-- StarryOS: https://github.com/Starry-OS/StarryOS
-- 荔枝派 SG2002: https://wiki.sipeed.com/hardware/zh/lichee/RV_Nano/5_peripheral.html
-- RK3588 RKNN Toolkit2: https://github.com/airockchip/rknn-toolkit2
-- ACT 论文: [Learning Fine-Grained Bimanual Manipulation with Low-Cost Hardware](https://huggingface.co/papers/2304.13705)
+```text
+/home/czw1/proj57-work/proj57/qemu_act_experiment/c_onnx/input_bins/image_1x1x3x224x224.bin
+/home/czw1/proj57-work/proj57/qemu_act_experiment/c_onnx/input_bins/state_1x2.bin
+/home/czw1/proj57-work/proj57/qemu_act_experiment/c_onnx/input_bins/action_q01_3.bin
+/home/czw1/proj57-work/proj57/qemu_act_experiment/c_onnx/input_bins/action_q99_3.bin
+```
 
-## 常见问题（FAQ）
+各文件含义：
 
-### Q1: "跑通 ACT 推理"的评估维度是什么？是否会考察实时性、内存占用、稳定性等指标？
+```text
+image_1x1x3x224x224.bin
+  预处理后的图片输入。
+  类型是 float32。
+  shape 是 [1, 1, 3, 224, 224]。
+  含义是 [batch, camera, channel, height, width]。
 
-比赛的首要目标是**推理结果的正确性**——即预处理、模型推理、后处理流水线完整跑通，输出的动作数据在合理误差范围内，动作趋势正确。评审专家组在综合评定时会额外关注工程实现质量（内存优化、代码质量、平台适配等），但**不设硬性的实时性指标**（如最低 FPS 或最大延迟阈值），也没有严格的稳定性压力测试要求。
+state_1x2.bin
+  归一化后的状态输入。
+  类型是 float32。
+  shape 是 [1, 2]。
 
-### Q2: 剪枝和量化后，模型输出与原始 FP32 模型一样吗？
+action_q01_3.bin
+  action 的 1% 分位数，用于反归一化。
 
-**不一样。** 剪枝和量化都会引入数值偏差，不可能是 bit-exact 完全一致：
+action_q99_3.bin
+  action 的 99% 分位数，用于反归一化。
+```
 
-- **剪枝**：直接移除权重或神经元，改变计算图结构
-- **量化**（FP32→INT8/FP16）：每层计算都会产生舍入误差并累积
+反归一化公式：
 
-评判推理正确性时**不要求输出数值精确一致**，而是考察**决策方向是否一致**。以差速驱动小车为例：
+```text
+real = (normalized + 1) / 2 * (q99 - q01) + q01
+```
 
-- 原模型判定左转（`left_vel < right_vel`） → 优化后仍判定左转 ✅
-- 原模型判定左转 → 优化后变成右转 ❌（方向反转，不合格）
+模型输出的 `action` 是归一化值，不是直接控制量。C 程序会用 `action_q01/action_q99` 把第一步动作还原为真实动作值。
 
-选手在模型优化后应自行验证输出动作的符号和相对大小关系是否与原始模型一致。
+## 四、交叉编译 ONNX Runtime
 
-### Q3: SG2002（256MB）内存不足时，是否允许使用 mmap、外部存储、swap 等方式？
+StarryOS/QEMU 的目标平台是 RISC-V，因此不能使用 x86_64 Linux 的 ONNX Runtime 动态库，需要交叉编译 RISC-V 版本。
 
-**允许。** SG2002 仅 256MB 内存，是比赛的核心挑战。选手可自由选择合理的技术手段来满足内存约束：
+ONNX Runtime 源码目录：
 
-- **mmap**：允许。将模型权重文件通过内存映射直接访问
-- **外部存储（TF 卡）**：允许。模型文件、输入数据可存放在外部存储上
-- **TPU SDK 自带的量化和压缩工具**：允许且鼓励使用
-- **系统 swap**：不禁止，但存储 I/O 速度有限，过度依赖可能导致推理极慢
+```text
+/home/czw1/ort-work/onnxruntime
+```
 
-总体原则：在给定硬件上，选手可自由选择技术手段，只要推理结果正确即可。
+交叉编译工具链：
 
-### Q4: 推理程序是否允许长期占用大部分系统资源？
+```text
+/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc
+/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-g++
+```
 
-**允许。** StarryOS 作为轻量级嵌入式操作系统，核心服务占用资源极少。推理任务为本比赛的核心负载，推理程序可以充分利用 CPU/TPU/内存资源，无需为其他非必要后台服务预留配额。
+交叉编译脚本：（这里非常非常慢 给我的wsl2跑崩了一次 我的5070的电脑跑了半个多小时）
+
+```text
+/home/czw1/proj57-work/proj57/qemu_act_experiment/build_ort_riscv64_musl.sh
+```
+
+编译出的 ONNX Runtime 主库：
+
+```text
+/home/czw1/ort-work/onnxruntime/build/Linux/MinSizeRel/libonnxruntime.so.1.26.0
+```
+
+当前部署包中保存的 RISC-V 运行库：
+
+```text
+/home/czw1/proj57-work/proj57/qemu_act_experiment/runtime_libs/riscv64/libonnxruntime.so.1
+/home/czw1/proj57-work/proj57/qemu_act_experiment/runtime_libs/riscv64/libatomic.so.1
+/home/czw1/proj57-work/proj57/qemu_act_experiment/runtime_libs/riscv64/libstdc++.so.6
+/home/czw1/proj57-work/proj57/qemu_act_experiment/runtime_libs/riscv64/libgcc_s.so.1
+```
+
+这些动态库的作用：
+
+```text
+libonnxruntime.so.1
+  ONNX Runtime 主库，负责加载 ONNX 模型并执行推理。
+
+libatomic.so.1
+  原子操作运行库。RISC-V 上部分 atomic 操作需要它。
+
+libstdc++.so.6
+  C++ 标准库。虽然推理程序是 C 写的，但 ONNX Runtime 内部是 C++ 实现。
+
+libgcc_s.so.1
+  GCC 运行时库，提供底层运行时支持。
+```
+
+## 五、C 语言推理程序
+
+当前正式使用的推理源码：
+
+```text
+/home/czw1/proj57-work/proj57/qemu_act_experiment/c_onnx/act_onnx_c.c
+```
+
+该程序直接使用 ONNX Runtime C API：
+
+```c
+#include <onnxruntime_c_api.h>
+```
+
+选择 C 语言版本的原因：
+
+```text
+1. 生成的 ELF 更简单，StarryOS 加载器更容易兼容。
+2. 不依赖 C++ wrapper、异常、RTTI、iostream 等复杂 C++ 机制。（我用c++复杂的机制会出问题 没整明白为啥）
+3. ONNX Runtime 官方提供 C API，C 程序可以直接完成模型加载和推理。
+```
+
+推理程序核心流程：
+
+```text
+1. 拼出模型和输入文件路径。
+2. 读取 image/state/action_q01/action_q99 四个 float32 bin 文件。
+3. 通过 OrtGetApiBase()->GetApi(ORT_API_VERSION) 获取 ONNX Runtime C API 函数表。
+4. 创建 OrtEnv。
+5. 创建 OrtSessionOptions。
+6. 加载 /root/act/act.onnx，创建 OrtSession。
+7. 创建 image/state 输入 Tensor。
+8. 调用 g_ort->Run(...) 执行推理。
+9. 从 output_tensor 中取出 action。
+10. 对第一步 action 做反归一化。
+11. 打印 left_vel/right_vel/gripper_target。
+12. 释放 ONNX Runtime 对象和 malloc 内存。
+```
+
+输出 shape：
+
+```text
+[1, 8, 3]
+```
+
+含义：
+
+```text
+1 = batch size
+8 = 一次预测未来 8 个动作步
+3 = 每步 3 个动作值
+```
+
+动作维度：
+
+```text
+left_vel
+right_vel
+gripper_target
+```
+
+第一步动作对应：
+
+```text
+action[0] = 第 1 步 left_vel
+action[1] = 第 1 步 right_vel
+action[2] = 第 1 步 gripper_target
+```
+
+## 六、交叉编译 C 推理程序
+
+进入 C 推理目录：
+
+```bash
+cd ~/proj57-work/proj57/qemu_act_experiment/c_onnx
+```
+
+交叉编译命令：
+
+```bash
+/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc \
+  -O2 \
+  -no-pie \
+  act_onnx_c.c \
+  -I/home/czw1/ort-work/onnxruntime/include/onnxruntime/core/session \
+  -L/home/czw1/ort-work/onnxruntime/build/Linux/MinSizeRel \
+  -lonnxruntime \
+  -Wl,-rpath,/lib \
+  -o act_onnx_c_riscv64
+```
+
+检查编译结果：
+
+```bash
+file act_onnx_c_riscv64
+readelf -d act_onnx_c_riscv64 | grep NEEDED
+```
+
+正常应看到：
+
+```text
+ELF 64-bit LSB executable, UCB RISC-V
+NEEDED Shared library: [libonnxruntime.so.1]
+NEEDED Shared library: [libc.so]
+```
+
+## 七、写入 StarryOS 镜像
+
+StarryOS 镜像路径：
+
+```text
+/home/czw1/starryos-work/StarryOS/make/disk.img
+```
+
+需要写入 StarryOS 的文件：
+
+```text
+/root/act/act.onnx
+/root/act/act_onnx_c_riscv64
+/root/act/input_bins/image_1x1x3x224x224.bin
+/root/act/input_bins/state_1x2.bin
+/root/act/input_bins/action_q01_3.bin
+/root/act/input_bins/action_q99_3.bin
+/lib/libonnxruntime.so.1
+/lib/libatomic.so.1
+/lib/libstdc++.so.6
+/lib/libgcc_s.so.1
+```
+
+写入方式是在 WSL2 中使用 `debugfs` 直接修改 StarryOS 的 ext4 镜像。
+
+基本流程：
+
+```bash
+cd ~/starryos-work/StarryOS
+
+e2fsck -f -y make/disk.img || true
+debugfs -w -f install_commands.debugfs make/disk.img
+e2fsck -f -y make/disk.img || true
+```
+
+命令含义：
+
+```text
+e2fsck -f -y make/disk.img
+  检查并修复 ext4 镜像。
+
+debugfs -w -f install_commands.debugfs make/disk.img
+  以写模式打开镜像，并根据命令文件写入部署文件。
+
+再次 e2fsck
+  写入完成后再次检查文件系统一致性。
+```
+
+## 八、在 StarryOS/QEMU 中运行
+
+启动 StarryOS：
+
+```bash
+cd ~/starryos-work/StarryOS
+make ARCH=riscv64 run
+```
+
+进入 StarryOS shell 后执行：
+
+```sh
+cd /root/act
+./act_onnx_c_riscv64
+```
+
+成功输出示例：
+
+```text
+ACT ONNX C inference start
+model: /root/act/act.onnx
+ORT version: 1.26.0
+ONNX C output shape: [1, 8, 3]
+first step: left_vel=+0.006228 | right_vel=-0.000566 | gripper_target=-0.000000
+```
+
+黄色 warning：
+
+```text
+Unknown CPU vendor. cpuinfo_vendor value: 0
+```
+
+这是 ONNX Runtime 识别不到 StarryOS/QEMU 的 CPU vendor，不影响推理结果。
+
+## 九、当前效果及本项目ai使用声明
+
+可执行文件大小12648个字节
+
+![8d687a70ed259ac566613ce08d033823](D:\WeChat_chatting_record\xwechat_files\wxid_ga7m4erhycxr22_5f4a\temp\RWTemp\2026-06\9e20f478899dc29eb19741386f9343c8\8d687a70ed259ac566613ce08d033823.png)
+
+推理时间这里显示25秒 但是我觉得这个time函数有问题 明显没有这么久 可能是因为qemu模拟的问题
+
+![ea204bcaeabe13f282e51fa65d17f612](D:\WeChat_chatting_record\xwechat_files\wxid_ga7m4erhycxr22_5f4a\temp\RWTemp\2026-06\9e20f478899dc29eb19741386f9343c8\ea204bcaeabe13f282e51fa65d17f612.png)
+
+
+
+> **本项目在文档撰写 ，排查bug方面使用ai 但是都是一些体力活 在核心的代码编写 流程设计上均由我个人独立完成**
