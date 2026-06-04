@@ -1,4 +1,4 @@
-
+﻿
 
 # ACT 模型在 StarryOS/QEMU 上的部署全过程总结
 
@@ -416,3 +416,13 @@ Unknown CPU vendor. cpuinfo_vendor value: 0
 
 
 > **本项目在文档撰写 ，排查bug方面使用ai编辑器 但是都是一些体力活 在核心的代码编写 流程设计 交叉编译上均由我个人独立完成 并且本项目没有借鉴任何开源代码 均由自己设计编写**
+## 10 补充试验
+待验证图片：
+
+![待验证图片 frame_000001](qemu_act_experiment/data/frame_000001.jpg)
+
+
+
+左转推理结果：
+
+![左转推理结果](docs/images/left_turn_inference_result.png)
