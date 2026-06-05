@@ -426,3 +426,17 @@ Unknown CPU vendor. cpuinfo_vendor value: 0
 左转推理结果：
 
 ![左转推理结果](docs/images/left_turn_inference_result.png)
+
+实验参数：
+可执行文件大小：12648字节
+
+推理耗时：
+real    0m 26.94s
+user    0m 0.00s
+sys     0m 0.1717986s
+
+
+左转输出：
+left_vel=-0.001547 
+right_vel=+0.007225
+gripper_target=-0.000000
