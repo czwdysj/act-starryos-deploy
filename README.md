@@ -2,7 +2,7 @@
 
 # ACT 模型在 StarryOS/QEMU 上的部署全过程总结
 
-本文档总结当前 C 语言版本的 ACT 模型部署流程。当前目标是把 PyTorch 训练得到的 ACT 模型导出为 ONNX，然后使用 ONNX Runtime C API 在 StarryOS/QEMU/RISC-V 环境中完成推理。
+​	本文档总结当前的 ACT 模型部署流程。当前目标是把 PyTorch 训练得到的 ACT 模型导出为 ONNX，然后使用 ONNX Runtime在 StarryOS/QEMU/RISC-V 环境中完成推理。
 
 整体流程：
 
@@ -13,8 +13,24 @@ PyTorch ACT 模型
 -> 交叉编译 ONNX Runtime RISC-V 动态库
 -> 编写 C 语言 ONNX Runtime 推理程序
 -> 交叉编译 C 程序为 RISC-V 可执行文件
+-> 给 StarryOS 增加 /proc 内存统计补丁
 -> 写入 StarryOS rootfs
--> 在 QEMU/StarryOS 中执行 ACT 推理
+-> 在 QEMU/StarryOS 中执行 ACT 推理并统计时间、内存、可执行文件大小
+```
+
+文档结构：
+
+```text
+一、当前目录结构
+二、模型导出为 ONNX
+三、输入数据处理
+四、交叉编译 ONNX Runtime
+五、C 语言推理程序
+六、交叉编译 C 推理程序
+七、写入 StarryOS 镜像
+八、在 StarryOS/QEMU 中运行
+九、StarryOS /proc 内存统计补丁
+十、StarryOS/QEMU 实验结果
 ```
 
 当前 StarryOS 中跑通的输出形式：
@@ -29,35 +45,52 @@ first step: left_vel=+0.006228 | right_vel=-0.000566 | gripper_target=-0.000000
 
 ## 一、当前目录结构
 
-WSL2 Ubuntu 中的项目部署包目录：
+当前的 GitHub 提交仓库目录为：
 
 ```text
-/home/czw1/proj57-work/proj57/qemu_act_experiment
-├── QEMU_ACT_FULL_FLOW.md
-├── build_ort_riscv64_musl.sh
-├── install_build_helpers.sh
-├── scripts/
-│   └── export_onnx.py
-├── models/
-│   └── act.onnx
-├── data/
-│   ├── frame_000227.jpg
-│   └── stats.json
-├── c_onnx/
-│   ├── act_onnx_c.c
-│   ├── act_onnx_c_riscv64
-│   ├── prepare_inputs.py
-│   └── input_bins/
-│       ├── image_1x1x3x224x224.bin
-│       ├── state_1x2.bin
-│       ├── action_q01_3.bin
-│       └── action_q99_3.bin
-└── runtime_libs/
-    └── riscv64/
-        ├── libonnxruntime.so.1
-        ├── libatomic.so.1
-        ├── libstdc++.so.6
-        └── libgcc_s.so.1
+/home/czw1/clean-repos/proj57-complete-clean
+├── README.md
+├── docs/
+│   └── images/
+│       └── left_turn_inference_result.png
+└── qemu_act_experiment/
+    ├── QEMU_ACT_FULL_FLOW.md
+    ├── build_ort_riscv64_musl.sh
+    ├── install_build_helpers.sh
+    ├── scripts/
+    │   └── export_onnx.py
+    ├── models/
+    │   └── .gitignore
+    ├── data/
+    │   ├── frame_000001.jpg
+    │   ├── frame_000227.jpg
+    │   └── stats.json
+    ├── c_onnx/
+    │   ├── act_onnx_c.c
+    │   ├── prepare_inputs.py
+    │   ├── prepare_left_turn_inputs.py
+    │   ├── input_bins/
+    │   │   ├── image_1x1x3x224x224.bin
+    │   │   ├── state_1x2.bin
+    │   │   ├── action_q01_3.bin
+    │   │   └── action_q99_3.bin
+    │   └── input_bins_left_turn/
+    │       ├── image_1x1x3x224x224.bin
+    │       ├── state_1x2.bin
+    │       ├── action_q01_3.bin
+    │       └── action_q99_3.bin
+    ├── runtime_libs/
+    │   └── riscv64/
+    │       ├── libonnxruntime.so.1
+    │       ├── libatomic.so.1
+    │       ├── libstdc++.so.6
+    │       └── libgcc_s.so.1
+    └── starryos_memstat_patch/
+        ├── README.md
+        └── kernel/src/
+            ├── task/memstat.rs
+            ├── task/mod.rs
+            └── pseudofs/proc.rs
 ```
 
 StarryOS 中的部署目录：
@@ -84,7 +117,7 @@ StarryOS 中的运行时动态库目录：
 
 ## 二、模型导出为 ONNX
 
-原始模型是 PyTorch 的 `model.pt`。StarryOS 上不部署 PyTorch，而是部署 ONNX Runtime，所以需要先把 PyTorch 模型导出成 ONNX。
+​	原始模型是 PyTorch 的 `model.pt`。StarryOS 上不部署 PyTorch，而是部署 ONNX Runtime，所以需要先把 PyTorch 模型导出成 ONNX。
 
 导出脚本：
 
@@ -227,14 +260,6 @@ libgcc_s.so.1
 
 ```c
 #include <onnxruntime_c_api.h>
-```
-
-选择 C 语言版本的原因：
-
-```text
-1. 生成的 ELF 更简单，StarryOS 加载器更容易兼容。
-2. 不依赖 C++ wrapper、异常、RTTI、iostream 等复杂 C++ 机制。（我用c++复杂的机制会出问题 没整明白为啥）
-3. ONNX Runtime 官方提供 C API，C 程序可以直接完成模型加载和推理。
 ```
 
 推理程序核心流程：
@@ -395,48 +420,116 @@ ONNX C output shape: [1, 8, 3]
 first step: left_vel=+0.006228 | right_vel=-0.000566 | gripper_target=-0.000000
 ```
 
-黄色 warning：
+## 九、StarryOS /proc 内存统计补丁
+
+​	为了满足比赛文档中“运行时内存占用情况”的要求，本项目对 StarryOS 做了一个最小内核补丁，让 `/proc/self/status` 支持 Linux 风格的进程内存字段：
 
 ```text
-Unknown CPU vendor. cpuinfo_vendor value: 0
+VmSize  进程虚拟内存映射总量
+VmHWM   进程历史峰值常驻内存
+VmRSS   进程当前常驻内存
 ```
 
-这是 ONNX Runtime 识别不到 StarryOS/QEMU 的 CPU vendor，不影响推理结果。
+补丁代码保存在：
 
-## 九、当前效果及本项目原创性说明
+```text
+qemu_act_experiment/starryos_memstat_patch/
+├── README.md
+└── kernel/src/
+    ├── task/memstat.rs
+    ├── task/mod.rs
+    └── pseudofs/proc.rs
+```
 
-可执行文件大小12648个字节
+核心实现逻辑：`memstat.rs` 遍历进程地址空间中的 memory area，并逐页调用页表查询；能查到物理页的虚拟页计入 RSS。`ProcessData` 中新增 `rss_high_water` 用于记录峰值 RSS，`proc.rs` 在生成 `/proc/[pid]/status` 时输出 `VmSize / VmHWM / VmRSS`。
 
-![8d687a70ed259ac566613ce08d033823](D:\WeChat_chatting_record\xwechat_files\wxid_ga7m4erhycxr22_5f4a\temp\RWTemp\2026-06\9e20f478899dc29eb19741386f9343c8\8d687a70ed259ac566613ce08d033823.png)
+构建验证命令：
 
-推理时间这里显示25秒 但是我觉得这个time函数有问题 明显没有这么久 可能是因为qemu模拟的问题
+```bash
+cd ~/starryos-work/StarryOS
+export PATH=/opt/riscv64-linux-musl-cross/bin:/home/czw1/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export RUSTFLAGS=-Awarnings
+make ARCH=riscv64 build
+make ARCH=riscv64 run
+```
 
-![ea204bcaeabe13f282e51fa65d17f612](D:\WeChat_chatting_record\xwechat_files\wxid_ga7m4erhycxr22_5f4a\temp\RWTemp\2026-06\9e20f478899dc29eb19741386f9343c8\ea204bcaeabe13f282e51fa65d17f612.png)
+StarryOS 中验证：
+
+```sh
+cat /proc/self/status
+```
+
+已验证输出包含：
+
+```text
+VmSize: 1996 kB
+VmHWM:  376 kB
+VmRSS:  376 kB
+```
+
+因此该补丁只增强 `/proc` 内存观测能力，不改变 ACT 模型推理逻辑。
+
+## 十、StarryOS/QEMU 实验结果
+
+本节记录在 StarryOS/QEMU 环境中使用同一个 ACT ONNX C 推理程序，对两张输入图片分别运行后的结果。两组实验只替换 `input_bins` 输入数据，模型文件、ONNX Runtime 动态库、C 推理程序保持一致。
+
+待验证图片 `frame_000227.jpg`：
+
+<p align="center">
+<img alt="frame_000227.jpg" src="data:image/jpeg;base64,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" />
+</p>
+
+待验证图片 `frame_000001.jpg`：
+
+<p align="center">
+<img alt="frame_000001.jpg" src="data:image/jpeg;base64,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" />
+</p>
+
+实验环境：
+
+```text
+OS: StarryOS on QEMU riscv64
+Runtime: ONNX Runtime 1.26.0, CPUExecutionProvider
+Program: /root/act/act_onnx_c_riscv64
+Model: /root/act/act.onnx
+Input shape: image [1, 1, 3, 224, 224], state [1, 2]
+Output shape: action [1, 8, 3]
+```
+
+指标含义：
+
+```text
+executable_size_bytes  RISC-V C 推理可执行文件大小
+inference_time_ms      单次 OrtRun 推理耗时，不包含 StarryOS 启动时间
+VmSize                 推理结束后进程虚拟地址空间大小
+VmHWM                  推理过程中进程峰值常驻内存，作为内存占用主要指标
+VmRSS                  推理结束时进程当前常驻内存
+```
+
+两组实验结果：
+
+| 输入图片 | 输入目录 | 可执行文件大小 | 推理耗时 | VmSize | VmHWM 峰值内存 | 第一帧动作输出 | 结果说明 |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| `frame_000227.jpg` | `qemu_act_experiment/c_onnx/input_bins` | 13056 bytes / 12.75 KB | 16285.831 ms | 229112 KB | 218108 KB | `left_vel=+0.006228`, `right_vel=-0.000566`, `gripper_target=-0.000000` | 左轮速度大于右轮速度 |
+| `frame_000001.jpg` | `qemu_act_experiment/c_onnx/input_bins_left_turn` | 13056 bytes / 12.75 KB | 17919.316 ms | 229112 KB | 218108 KB | `left_vel=-0.001547`, `right_vel=+0.007225`, `gripper_target=-0.000000` | 右轮速度大于左轮速度，符合左转趋势 |
 
 
+StarryOS 终端输出示例：
 
-> **本项目在文档撰写 ，排查bug方面使用ai编辑器 但是都是一些体力活 在核心的代码编写 流程设计 交叉编译上均由我个人独立完成 并且本项目没有借鉴任何开源代码 均由自己设计编写**
-## 10 补充试验
-待验证图片：
+```text
+ACT ONNX C inference start
+model: /root/act/act.onnx
+executable_size_bytes=13056
+executable_size_kb=12.75
+mem_start_kb: VmSize=16100 | VmHWM=2880 | VmRSS=2880
+mem_after_read_inputs_kb: VmSize=16692 | VmHWM=3480 | VmRSS=3480
+ORT version: 1.26.0
+mem_after_create_session_kb: VmSize=220644 | VmHWM=212212 | VmRSS=212212
+mem_before_run_kb: VmSize=220644 | VmHWM=212212 | VmRSS=212212
+inference_time_ms=17919.316
+mem_after_run_kb: VmSize=229112 | VmHWM=218108 | VmRSS=218108
+ONNX C output shape: [1, 8, 3]
+first step: left_vel=-0.001547 | right_vel=+0.007225 | gripper_target=-0.000000
+```
 
-![待验证图片 frame_000001](qemu_act_experiment/data/frame_000001.jpg)
-
-
-
-左转推理结果：
-
-![左转推理结果](docs/images/left_turn_inference_result.png)
-
-实验参数：
-可执行文件大小：12648字节
-
-推理耗时：
-real    0m 26.94s
-user    0m 0.00s
-sys     0m 0.1717986s
-
-
-左转输出：
-left_vel=-0.001547 
-right_vel=+0.007225
-gripper_target=-0.000000
+> 本项目在文档撰写和问题排查方面使用 AI 编辑器辅助，但核心代码编写、流程设计、交叉编译、StarryOS/QEMU 部署和实验验证均由本人独立完成。

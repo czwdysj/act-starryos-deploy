@@ -3,10 +3,19 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 
 
 static const OrtApi* g_ort = NULL;
+
+typedef struct {
+    long vm_size_kb;
+    long vm_hwm_kb;
+    long vm_rss_kb;
+} MemStats;
 
 static void fail(const char* msg) {
     fprintf(stderr, "%s\n", msg);
@@ -27,6 +36,79 @@ static void make_path(char* out, size_t out_size, const char* a, const char* b) 
     if (n < 0 || (size_t)n >= out_size) {
         fail("path too long");
     }
+}
+
+static double now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0.0;
+    }
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static void print_executable_size(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        printf("executable_size_bytes=-1\n");
+        printf("executable_size_kb=-1\n");
+        return;
+    }
+    printf("executable_size_bytes=%ld\n", (long)st.st_size);
+    printf("executable_size_kb=%.2f\n", (double)st.st_size / 1024.0);
+}
+
+static long parse_status_kb(const char* line, const char* key) {
+    size_t key_len = strlen(key);
+    if (strncmp(line, key, key_len) != 0) {
+        return -1;
+    }
+    long value = -1;
+    if (sscanf(line + key_len, "%ld", &value) != 1) {
+        return -1;
+    }
+    return value;
+}
+
+static MemStats read_mem_stats(void) {
+    MemStats stats;
+    stats.vm_size_kb = -1;
+    stats.vm_hwm_kb = -1;
+    stats.vm_rss_kb = -1;
+
+    FILE* fp = fopen("/proc/self/status", "r");
+    if (fp == NULL) {
+        return stats;
+    }
+
+    char line[128];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        long value = parse_status_kb(line, "VmSize:");
+        if (value >= 0) {
+            stats.vm_size_kb = value;
+            continue;
+        }
+        value = parse_status_kb(line, "VmHWM:");
+        if (value >= 0) {
+            stats.vm_hwm_kb = value;
+            continue;
+        }
+        value = parse_status_kb(line, "VmRSS:");
+        if (value >= 0) {
+            stats.vm_rss_kb = value;
+        }
+    }
+    fclose(fp);
+    return stats;
+}
+
+static void print_mem_stats(const char* label) {
+    MemStats stats = read_mem_stats();
+    printf(
+        "mem_%s_kb: VmSize=%ld | VmHWM=%ld | VmRSS=%ld\n",
+        label,
+        stats.vm_size_kb,
+        stats.vm_hwm_kb,
+        stats.vm_rss_kb);
 }
 
 static float* read_f32_file(const char* path, size_t expected_count) {
@@ -105,11 +187,14 @@ int main(int argc, char** argv) {
 
     printf("ACT ONNX C inference start\n");
     printf("model: %s\n", model_path);
+    print_executable_size(argv[0]);
+    print_mem_stats("start");
 
     float* image = read_f32_file(image_path, 1 * 1 * 3 * 224 * 224);
     float* state = read_f32_file(state_path, 1 * 2);
     float* action_q01 = read_f32_file(q01_path, 3);
     float* action_q99 = read_f32_file(q99_path, 3);
+    print_mem_stats("after_read_inputs");
 
     g_ort = OrtGetApiBase()->GetApi(ORT_API_VERSION);
     if (g_ort == NULL) {
@@ -130,6 +215,7 @@ int main(int argc, char** argv) {
     check_ort(g_ort->SetIntraOpNumThreads(session_options, 1), "SetIntraOpNumThreads");
     check_ort(g_ort->SetSessionGraphOptimizationLevel(session_options, ORT_ENABLE_ALL), "SetSessionGraphOptimizationLevel");
     check_ort(g_ort->CreateSession(env, model_path, session_options, &session), "CreateSession");
+    print_mem_stats("after_create_session");
 
     check_ort(g_ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memory_info), "CreateCpuMemoryInfo");
 
@@ -162,6 +248,8 @@ int main(int argc, char** argv) {
     const OrtValue* input_values[] = {image_tensor, state_tensor};
     const char* output_names[] = {"action"};
 
+    print_mem_stats("before_run");
+    double run_start_ms = now_ms();
     check_ort(
         g_ort->Run(
             session,
@@ -173,6 +261,9 @@ int main(int argc, char** argv) {
             1,
             &output_tensor),
         "Run");
+    double run_end_ms = now_ms();
+    printf("inference_time_ms=%.3f\n", run_end_ms - run_start_ms);
+    print_mem_stats("after_run");
 
     print_shape(output_tensor);
 
